@@ -20,6 +20,8 @@ typedef signed short i16;
 #define SYS_ppoll 73
 #define SYS_readlinkat 78
 #define SYS_unlinkat 35
+#define SYS_mkdirat 34
+#define SYS_symlinkat 36
 #define SYS_execve 221
 #define SYS_geteuid 175
 #define SYS_exit 93
@@ -33,6 +35,8 @@ typedef signed short i16;
 #define SYS_poll 168
 #define SYS_readlinkat 327
 #define SYS_unlinkat 328
+#define SYS_mkdirat 323
+#define SYS_symlinkat 331
 #define SYS_execve 11
 #define SYS_geteuid 49
 #define SYS_exit 1
@@ -46,10 +50,24 @@ typedef signed short i16;
 #define SOCK_STREAM 1
 #define AT_FDCWD (-100)
 
+#ifndef FAN_PATH
 #define FAN_PATH "/sys/class/thermal/cooling_device0/cur_state"
+#endif
+#ifndef BOOT_LEVEL_PATH
+#define BOOT_LEVEL_PATH "/etc/fanctl-boot-level"
+#endif
+#ifndef BOOT_UNIT_PATH
+#define BOOT_UNIT_PATH "/etc/systemd/system/fanctl-fan-boot.service"
+#endif
+#ifndef BOOT_WANTS_PATH
+#define BOOT_WANTS_PATH "/etc/systemd/system/multi-user.target.wants/fanctl-fan-boot.service"
+#endif
+#ifndef BOOT_WANTS_DIR
+#define BOOT_WANTS_DIR "/etc/systemd/system/multi-user.target.wants"
+#endif
 
 #define WIN_W 440
-#define WIN_H 260
+#define WIN_H 315
 #define SLIDER_X 40
 #define SLIDER_Y 145
 #define SLIDER_W 360
@@ -316,6 +334,48 @@ static long sc_unlinkat(long dirfd, const char *path, long flags) {
     register long r1 __asm__("r1") = (long)path;
     register long r2 __asm__("r2") = flags;
     register long r7 __asm__("r7") = SYS_unlinkat;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
+    return r0;
+#endif
+}
+
+static long sc_mkdirat(long dirfd, const char *path, long mode) {
+#if defined(HOST_TEST)
+    extern int mkdirat(int, const char *, unsigned int);
+    return mkdirat((int)dirfd, path, (unsigned int)mode);
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = dirfd;
+    register long x1 __asm__("x1") = (long)path;
+    register long x2 __asm__("x2") = mode;
+    register long x8 __asm__("x8") = SYS_mkdirat;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+#else
+    register long r0 __asm__("r0") = dirfd;
+    register long r1 __asm__("r1") = (long)path;
+    register long r2 __asm__("r2") = mode;
+    register long r7 __asm__("r7") = SYS_mkdirat;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
+    return r0;
+#endif
+}
+
+static long sc_symlinkat(const char *target, long dirfd, const char *linkpath) {
+#if defined(HOST_TEST)
+    extern int symlinkat(const char *, int, const char *);
+    return symlinkat(target, (int)dirfd, linkpath);
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = (long)target;
+    register long x1 __asm__("x1") = dirfd;
+    register long x2 __asm__("x2") = (long)linkpath;
+    register long x8 __asm__("x8") = SYS_symlinkat;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+#else
+    register long r0 __asm__("r0") = (long)target;
+    register long r1 __asm__("r1") = dirfd;
+    register long r2 __asm__("r2") = (long)linkpath;
+    register long r7 __asm__("r7") = SYS_symlinkat;
     __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
     return r0;
 #endif
@@ -594,6 +654,8 @@ static u8 font_reply_buffer[4096];
 static u32 request_buffer[1024];
 
 static int fan_level;
+static int boot_level = -1;
+static int boot_enabled;
 static int fan_duty_percent = -1;
 static int fan_rpm = -1;
 static char pwm_duty_path[128];
@@ -601,6 +663,7 @@ static char fan_rpm_path[128];
 static int dragging;
 static int window_dragging;
 static int hover_control;
+static int hover_boot = -1;
 static int window_x = 80;
 static int window_y = 80;
 static int drag_root_x;
@@ -1195,6 +1258,98 @@ static void copy_path(char *dst, const char *src) {
     mem_copy((u8 *)dst, (const u8 *)src, len + 1u);
 }
 
+static int write_file_mode(const char *path, const char *data, u32 length, u32 mode) {
+    long fd = sc_openat(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    u32 written = 0;
+    if (fd < 0) return 0;
+    while (written < length) {
+        long rc = sc_write(fd, data + written, length - written);
+        if (rc <= 0) {
+            sc_close(fd);
+            return 0;
+        }
+        written += (u32)rc;
+    }
+    sc_close(fd);
+    return 1;
+}
+
+static int read_boot_level(void) {
+    char buf[16];
+    int len = read_text_file(BOOT_LEVEL_PATH, buf, sizeof(buf));
+    int i;
+    if (len <= 0) return -1;
+    for (i = 0; i < len; i++) {
+        if (buf[i] >= '0' && buf[i] <= '4') return buf[i] - '0';
+    }
+    return -1;
+}
+
+static int get_self_path(char *path, u32 capacity) {
+    long len = sc_readlinkat(AT_FDCWD, "/proc/self/exe", path, (long)capacity - 1);
+    if (len <= 0 || (u32)len >= capacity) return 0;
+    path[len] = 0;
+    return 1;
+}
+
+static void append_string(char *dst, u32 *pos, u32 capacity, const char *text) {
+    while (*text && *pos + 1u < capacity) dst[(*pos)++] = *text++;
+    dst[*pos] = 0;
+}
+
+static int install_boot_service(int level) {
+#if defined(FANCTL_NO_BOOT_INSTALL)
+    (void)level;
+    return 0;
+#else
+    static const char unit_head[] =
+        "[Unit]\n"
+        "Description=Apply Raspberry Pi PWM fan boot level\n"
+        "After=local-fs.target systemd-modules-load.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=\"";
+    static const char unit_tail[] =
+        "\" --boot\n"
+        "RemainAfterExit=no\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n";
+    char executable[512];
+    char unit[1024];
+    char level_text[2];
+    u32 pos = 0;
+    long fd;
+    if (!path_is_readable("/run/systemd/system")) return 0;
+    if (!get_self_path(executable, sizeof(executable))) return 0;
+    level_text[0] = (char)('0' + level);
+    level_text[1] = '\n';
+    if (!write_file_mode(BOOT_LEVEL_PATH, level_text, 2, 0644)) return 0;
+    append_string(unit, &pos, sizeof(unit), unit_head);
+    append_string(unit, &pos, sizeof(unit), executable);
+    append_string(unit, &pos, sizeof(unit), unit_tail);
+    fd = sc_openat(AT_FDCWD, BOOT_UNIT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    {
+        u32 written = 0;
+        while (written < pos) {
+            long rc = sc_write(fd, unit + written, pos - written);
+            if (rc <= 0) {
+                sc_close(fd);
+                return 0;
+            }
+            written += (u32)rc;
+        }
+    }
+    sc_close(fd);
+    sc_mkdirat(AT_FDCWD, BOOT_WANTS_DIR, 0755);
+    sc_unlinkat(AT_FDCWD, BOOT_WANTS_PATH, 0);
+    if (sc_symlinkat(BOOT_UNIT_PATH, AT_FDCWD, BOOT_WANTS_PATH) < 0) return 0;
+    return 1;
+#endif
+}
+
 static int capture_pwm_fan_paths(u32 index) {
     static const char *fan_suffixes[] = {
         "/fan1_input", "/fan2_input", "/fan3_input", "/fan4_input",
@@ -1373,6 +1528,16 @@ static int control_at(int x, int y) {
     return 0;
 }
 
+static int boot_button_at(int x, int y) {
+    int i;
+    if (y < 251 || y > 283) return -1;
+    for (i = 0; i < 5; i++) {
+        int center_x = 218 + i * 40;
+        if (x >= center_x - 15 && x <= center_x + 15) return i;
+    }
+    return -1;
+}
+
 static void draw_close_glyph(int cx, int cy) {
     int i;
     for (i = 0; i < 9; i++) {
@@ -1388,6 +1553,27 @@ static void draw_titlebar_controls(void) {
     fill_circle(close_bg, WIN_W - 48, 14, 28);
     fill_rect(COLOR_WHITE, WIN_W - 77, 27, 10, 2);
     draw_close_glyph(WIN_W - 34, 28);
+}
+
+static void draw_boot_controls(void) {
+    int i;
+    fill_rect(COLOR_TRACK, 24, 237, WIN_W - 48, 1);
+    draw_text(COLOR_MUTED, 24, 273, "AUTO BOOT LEVEL");
+    for (i = 0; i < 5; i++) {
+        int center_x = 218 + i * 40;
+        int selected = boot_enabled && boot_level == i;
+        int hovered = hover_boot == i;
+        u32 background = selected ? COLOR_ACCENT :
+                         hovered ? COLOR_CONTROL_HOVER : COLOR_TRACK;
+        u32 foreground = (selected || hovered) ? COLOR_WHITE : COLOR_TEXT;
+        char label[2];
+        fill_circle(background, center_x - 13, 254, 26);
+        label[0] = (char)('0' + i);
+        label[1] = 0;
+        set_background(background);
+        draw_text(foreground, center_x - 4, 272, label);
+        set_background(COLOR_BG);
+    }
 }
 
 static void make_duty_text(char *text) {
@@ -1451,13 +1637,30 @@ static void make_rpm_text(char *text) {
     text[pos] = 0;
 }
 
+static void make_boot_footer(char *text) {
+    static const char enabled_prefix[] = "Boot level ";
+    static const char disabled[] = "Select a boot level above";
+    u32 pos = 0;
+    u32 i;
+    if (!boot_enabled) {
+        for (i = 0; disabled[i]; i++) text[i] = disabled[i];
+        text[i] = 0;
+        return;
+    }
+    for (i = 0; i < sizeof(enabled_prefix) - 1u; i++) text[pos++] = enabled_prefix[i];
+    text[pos++] = (char)('0' + boot_level);
+    append_string(text, &pos, 48, " enabled");
+}
+
 static void draw_ui(void) {
     int knob_x = knob_center_x(fan_level);
     char duty_text[24];
     char rpm_text[24];
+    char boot_footer[48];
     int i;
     make_duty_text(duty_text);
     make_rpm_text(rpm_text);
+    make_boot_footer(boot_footer);
     fill_rect(COLOR_BG, 0, 0, WIN_W, WIN_H);
     fill_rect(COLOR_HEADER, 0, 0, WIN_W, 56);
     fill_circle(COLOR_ACCENT, 18, 19, 18);
@@ -1489,7 +1692,8 @@ static void draw_ui(void) {
     }
 
     draw_text(status_color, 40, 219, status_text);
-    draw_text(COLOR_MUTED, 40, 243, "Drag or click to set level");
+    draw_boot_controls();
+    draw_text(boot_enabled ? COLOR_SUCCESS : COLOR_MUTED, 24, 301, boot_footer);
 }
 
 static int set_fan_level_from_ui(int level) {
@@ -1506,6 +1710,18 @@ static int set_fan_level_from_ui(int level) {
     }
     update_measured_values();
     return 1;
+}
+
+static void save_boot_level_from_ui(int level) {
+    boot_level = level;
+    boot_enabled = install_boot_service(level);
+    if (boot_enabled) {
+        status_text = "Boot level saved for next startup";
+        status_color = COLOR_SUCCESS;
+    } else {
+        status_text = "Cannot save boot level: permission denied";
+        status_color = COLOR_ERROR;
+    }
 }
 
 static int slider_event_y(int y) {
@@ -1563,6 +1779,9 @@ static void event_loop(void) {
                 drag_root_y = (i16)get_u16(event + 22);
                 drag_window_x = window_x;
                 drag_window_y = window_y;
+            } else if (event[1] == 1 && boot_button_at(x, y) >= 0) {
+                save_boot_level_from_ui(boot_button_at(x, y));
+                redraw = 1;
             } else if (event[1] == 4 && fan_level < 4) {
                 set_fan_level_from_ui(fan_level + 1);
                 redraw = 1;
@@ -1588,8 +1807,10 @@ static void event_loop(void) {
                 redraw = set_fan_level_from_ui(level_from_x(x));
             } else {
                 int control = control_at(x, y);
-                if (control != hover_control) {
+                int boot = boot_button_at(x, y);
+                if (control != hover_control || boot != hover_boot) {
                     hover_control = control;
+                    hover_boot = boot;
                     redraw = 1;
                 }
             }
@@ -1646,6 +1867,11 @@ int c_main(int argc, char **argv, char **envp) {
         print_usage();
         return 0;
     }
+    if (argc > 1 && str_eq(argv[1], "--boot")) {
+        int level = read_boot_level();
+        if (level < 0) return 1;
+        return write_fan_level(level) ? 0 : 1;
+    }
 
     {
         int skip_elevation = 0;
@@ -1665,6 +1891,11 @@ int c_main(int argc, char **argv, char **envp) {
     detect_pwm_duty_path();
     fan_duty_percent = read_measured_pwm_percent();
     fan_rpm = read_measured_fan_rpm();
+    boot_level = read_boot_level();
+    boot_enabled = boot_level >= 0 &&
+                   path_is_readable(BOOT_UNIT_PATH) &&
+                   path_is_readable(BOOT_WANTS_PATH);
+    if (!boot_enabled) boot_level = -1;
     fan_level = read_fan_level();
     if (fan_level < 0) {
         fan_level = 0;

@@ -8,6 +8,8 @@
 
 窗口中可拖动滑条、点击轨道、使用鼠标滚轮或左右方向键切换 `0-4` 档。PWM 占空比直接读取风扇驱动暴露的 hwmon `pwm1` 输出值（`pwm1 / 255`），风扇转速读取对应的 `fanN_input`（RPM），每 250 ms 刷新；找不到实际数据时显示 `N/A`。程序不使用浏览器、Python、GTK 或 Qt，二进制本身不依赖任何动态库。
 
+界面底部的 `AUTO BOOT LEVEL` 可以单独选择 `0-4` 中的开机档位。点击圆圈后，程序会保存 `/etc/fanctl-boot-level`，创建 systemd 主单元 `/etc/systemd/system/fanctl-fan-boot.service`，并在 `/etc/systemd/system/multi-user.target.wants/` 中建立启用链接。系统启动时会以 `--boot` 参数运行当前二进制，按保存的档位写入 `cur_state`。开机档位与当前运行档位相互独立。
+
 ## 选择文件
 
 - 64 位 Raspberry Pi OS：`fanctl-ui-aarch64`
